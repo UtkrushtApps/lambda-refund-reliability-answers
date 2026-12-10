@@ -10,37 +10,23 @@ terraform {
 }
 
 provider "aws" {
-  region                      = var.aws_region
-  access_key                  = "test"
-  secret_key                  = "test"
-  s3_use_path_style           = true
-  skip_credentials_validation = true
-  skip_metadata_api_check     = true
-  skip_requesting_account_id  = true
-
-  endpoints {
-    dynamodb = var.localstack_endpoint
-    iam      = var.localstack_endpoint
-    lambda   = var.localstack_endpoint
-    logs     = var.localstack_endpoint
-    s3       = var.localstack_endpoint
-    sqs      = var.localstack_endpoint
-    sts      = var.localstack_endpoint
-  }
+  region = var.aws_region
 }
+
+data "aws_caller_identity" "current" {}
 
 locals {
   service_name = "refund-settlement"
   lambda_zip   = "${path.module}/../build/refund_worker.zip"
   common_tags = {
     Service     = "refund-settlement"
-    Environment = "local"
+    Environment = "sandbox"
     Owner       = "marketplace-payments"
   }
 }
 
 resource "aws_s3_bucket" "settlements" {
-  bucket        = "refund-settlements-local"
+  bucket        = "refund-settlements-${data.aws_caller_identity.current.account_id}"
   force_destroy = true
   tags          = local.common_tags
 }
@@ -165,7 +151,6 @@ resource "aws_lambda_function" "worker" {
     variables = {
       SETTLEMENT_BUCKET = aws_s3_bucket.settlements.bucket
       LEDGER_TABLE      = aws_dynamodb_table.ledger.name
-      AWS_ENDPOINT_URL  = var.localstack_endpoint
       DLQ_QUEUE_URL     = aws_sqs_queue.refund_dlq.url
       LOG_LEVEL         = "INFO"
     }

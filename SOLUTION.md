@@ -12,5 +12,5 @@
 
 6. Update Terraform IAM and configuration: allow the Lambda role to `sqs:SendMessage` to the DLQ queue, and pass `DLQ_QUEUE_URL` to the Lambda via environment variables.
 
-7. Redeploy Terraform and confirm with the provided scripts/tests: run `run.sh`, then run `tests/check_idempotent_replay.sh`, `tests/check_mixed_batch_isolation.sh`, and `tests/check_delivery_timing.sh`. Verify that replaying the same refund produces exactly one S3 object and one DynamoDB item, and that malformed items are visible in the DLQ while healthy items settle exactly once.
+7. Redeploy Terraform and confirm with the provided scripts/tests: run `build.sh`, then run `tests/check_idempotent_replay.sh`, `tests/check_mixed_batch_isolation.sh`, and `tests/check_delivery_timing.sh`. Verify that replaying the same refund produces exactly one S3 object and one DynamoDB item, and that malformed items are visible in the DLQ while healthy items settle exactly once.
 

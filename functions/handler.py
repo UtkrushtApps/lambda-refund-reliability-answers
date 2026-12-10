@@ -14,16 +14,15 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=LOG_LEVEL, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
 BUCKET = os.environ["SETTLEMENT_BUCKET"]
 TABLE_NAME = os.environ["LEDGER_TABLE"]
 DLQ_QUEUE_URL = os.environ.get("DLQ_QUEUE_URL")
 
-s3 = boto3.client("s3", endpoint_url=ENDPOINT_URL)
-dynamodb = boto3.resource("dynamodb", endpoint_url=ENDPOINT_URL)
+s3 = boto3.client("s3")
+dynamodb = boto3.resource("dynamodb")
 ledger = dynamodb.Table(TABLE_NAME)
 
-sqs = boto3.client("sqs", endpoint_url=ENDPOINT_URL) if DLQ_QUEUE_URL else None
+sqs = boto3.client("sqs") if DLQ_QUEUE_URL else None
 
 
 def _required_string(payload, name):
