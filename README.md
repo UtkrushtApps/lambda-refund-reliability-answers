@@ -12,9 +12,9 @@ The objectives in this assessment are open-ended on purpose. Use your skill and 
 - The on-call engineer tried to follow a single refund through the system while investigating the above and found it was not possible to tell which log lines and records belonged to it.
 
 ## Working with AWS
-- **Your workspace is already signed in.** The terminal and the editor are connected to the AWS account provided to you, so the AWS CLI works as it is (`aws sts get-caller-identity` shows which account). The Open AWS Console button opens the same account in your browser; use the Asia Pacific (Mumbai) region, `ap-south-1`, where this stack lives.
+- **Your workspace is already signed in.** The terminal and the editor are connected to the AWS account provided to you, so the AWS CLI works as it is (`aws sts get-caller-identity` shows which account). The Open AWS Console button opens the same account in your browser; use the Asia Pacific (Mumbai) region, `ap-south-1`, where this stack lives. AWS CloudShell, which you will also see in the console, is another place to run AWS CLI commands in the same account.
 - **Here is what is deployed.** The Lambda function `refund-settlement-worker`, the DynamoDB tables `refund-settlement-ledger` and `refund-customer-balances`, and the function's log group in CloudWatch. In the console look under Lambda > Functions, DynamoDB > Tables (Explore items shows the rows) and CloudWatch > Log groups.
-- **Editing files does not change AWS by itself.** After you change `functions/handler.py` or anything under `infra/`, run `bash build.sh` in the terminal. It packages the function and applies your changes to the account; refresh the console afterwards and your change is there.
+- **Editing code in the editor only changes your sandbox.** After your changes, run `bash build.sh` in the terminal. It rebuilds and redeploys, and then AWS reflects your work. Refresh the console to see it.
 - **Experiments and checks run against what is deployed**, so rebuild before you try a change. `scripts/inspect_state.sh` shows what the tables hold, and `scripts/reset_state.sh` clears both tables between experiments.
 - **Treat the console as read-only.** Changes made by hand there are not part of your solution, and the next build may overwrite them.
 
