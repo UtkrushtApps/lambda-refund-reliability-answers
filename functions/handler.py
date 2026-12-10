@@ -2,27 +2,31 @@ import json
 import logging
 import os
 import time
-import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
 
 import boto3
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
-from boto3.dynamodb.conditions import Attr
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(level=LOG_LEVEL, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-BUCKET = os.environ["SETTLEMENT_BUCKET"]
-TABLE_NAME = os.environ["LEDGER_TABLE"]
-DLQ_QUEUE_URL = os.environ.get("DLQ_QUEUE_URL")
+LEDGER_TABLE = os.environ["LEDGER_TABLE"]
+BALANCES_TABLE = os.environ["BALANCES_TABLE"]
 
-s3 = boto3.client("s3")
-dynamodb = boto3.resource("dynamodb")
-ledger = dynamodb.Table(TABLE_NAME)
+dynamodb = boto3.client("dynamodb")
+_serializer = TypeSerializer()
 
-sqs = boto3.client("sqs") if DLQ_QUEUE_URL else None
+MAX_TRANSACTION_ATTEMPTS = 4
+
+
+def _typed(item):
+    return {key: _serializer.serialize(value) for key, value in item.items()}
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _required_string(payload, name):
@@ -33,6 +37,9 @@ def _required_string(payload, name):
 
 
 def _validate_refund(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("refund request must be a JSON object")
+
     refund_id = _required_string(payload, "refund_id")
     order_id = _required_string(payload, "order_id")
     account_id = _required_string(payload, "customer_account_id")
@@ -41,10 +48,10 @@ def _validate_refund(payload):
     requested_at = _required_string(payload, "requested_at")
 
     amount_cents = payload.get("amount_cents")
-    if not isinstance(amount_cents, int) or amount_cents <= 0:
+    if not isinstance(amount_cents, int) or isinstance(amount_cents, bool) or amount_cents <= 0:
         raise ValueError("amount_cents must be a positive integer")
     if currency != "USD":
-        raise ValueError("only USD refunds are supported in this local workflow")
+        raise ValueError("only USD refunds are supported in this workflow")
 
     delay_ms = payload.get("processing_delay_ms", 0)
     if not isinstance(delay_ms, int) or delay_ms < 0:
@@ -63,246 +70,149 @@ def _validate_refund(payload):
     }
 
 
-def _settlement_id(refund_id: str) -> str:
-    # Business idempotency: same refund_id must settle once.
-    return refund_id
-
-
-def _settlement_s3_key(refund_id: str) -> str:
-    # Deterministic S3 location to guarantee "exactly one" object for a refund.
-    return f"settlements/{refund_id}/settlement.json"
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _build_settlement_document(refund: dict, message_id: str, settled_at: str, status: str = "SETTLED"):
-    return {
-        "settlement_id": _settlement_id(refund["refund_id"]),
-        "refund_id": refund["refund_id"],
-        "order_id": refund["order_id"],
-        "customer_account_id": refund["customer_account_id"],
-        "amount_cents": int(refund["amount_cents"]),
-        "currency": refund["currency"],
-        "reason": refund["reason"],
-        "requested_at": refund["requested_at"],
-        "settled_at": settled_at,
-        "source_message_id": message_id,
-        "correlation_id": refund.get("correlation_id", ""),
-        "status": status,
-    }
-
-
-def _dynamodb_item_for(refund: dict, message_id: str, settled_at: str, s3_key: str, status: str = "SETTLED"):
-    return {
-        "settlement_id": _settlement_id(refund["refund_id"]),
-        "refund_id": refund["refund_id"],
-        "order_id": refund["order_id"],
-        "customer_account_id": refund["customer_account_id"],
-        "amount_cents": Decimal(refund["amount_cents"]),
-        "currency": refund["currency"],
-        "reason": refund["reason"],
-        "requested_at": refund["requested_at"],
-        "settled_at": settled_at,
-        "s3_key": s3_key,
-        "source_message_id": message_id,
-        "correlation_id": refund.get("correlation_id", ""),
-        "status": status,
-    }
-
-
-def _ensure_s3_object(refund_or_item: dict, message_id: str, settled_at: str, s3_key: str):
-    # If S3 already has the deterministic object, do nothing.
-    try:
-        s3.head_object(Bucket=BUCKET, Key=s3_key)
-        return
-    except ClientError as e:
-        code = e.response.get("Error", {}).get("Code")
-        if code not in {"404", "NoSuchKey", "NotFound"}:
-            raise
-
-    # Build doc either from the refund payload or from a DynamoDB item.
-    if "processing_delay_ms" in refund_or_item or "order_id" in refund_or_item:
-        doc_refund = {
-            "refund_id": refund_or_item["refund_id"],
-            "order_id": refund_or_item["order_id"],
-            "customer_account_id": refund_or_item["customer_account_id"],
-            "amount_cents": refund_or_item["amount_cents"],
-            "currency": refund_or_item["currency"],
-            "reason": refund_or_item["reason"],
-            "requested_at": refund_or_item["requested_at"],
-            "correlation_id": refund_or_item.get("correlation_id", ""),
-        }
-    else:
-        # Dynamo item form
-        doc_refund = {
-            "refund_id": refund_or_item["refund_id"],
-            "order_id": refund_or_item["order_id"],
-            "customer_account_id": refund_or_item["customer_account_id"],
-            "amount_cents": refund_or_item["amount_cents"],
-            "currency": refund_or_item["currency"],
-            "reason": refund_or_item["reason"],
-            "requested_at": refund_or_item["requested_at"],
-            "correlation_id": refund_or_item.get("correlation_id", ""),
-        }
-
-    doc = _build_settlement_document(doc_refund, message_id=message_id, settled_at=settled_at)
-
-    s3.put_object(
-        Bucket=BUCKET,
-        Key=s3_key,
-        Body=json.dumps(doc, separators=(",", ":")).encode("utf-8"),
-        ContentType="application/json",
-    )
-
-
-def _settle_refund_idempotent(refund: dict, message_id: str):
+def _pay_out_via_provider(refund):
+    # Stands in for the call to the external payout provider.
     delay_ms = refund.get("processing_delay_ms", 0)
     if delay_ms:
         time.sleep(min(delay_ms / 1000.0, 6.0))
 
-    settled_at = _now_iso()
-    settlement_key = _settlement_id(refund["refund_id"])
-    s3_key = _settlement_s3_key(refund["refund_id"])
 
-    item = _dynamodb_item_for(refund, message_id=message_id, settled_at=settled_at, s3_key=s3_key)
-
-    try:
-        ledger.put_item(Item=item, ConditionExpression=Attr("settlement_id").not_exists())
-        # First writer: ensure S3 artifact exists.
-        _ensure_s3_object(refund, message_id=message_id, settled_at=settled_at, s3_key=s3_key)
-        logger.info("settled refund_id=%s (new), message_id=%s", refund["refund_id"], message_id)
-        return settlement_key
-    except ClientError as e:
-        # Conditional failure -> already settled by another attempt.
-        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-            raise
-
-    existing = ledger.get_item(Key={"settlement_id": settlement_key}).get("Item")
-    if not existing:
-        # Very unlikely, but handle safely.
-        _ensure_s3_object(refund, message_id=message_id, settled_at=settled_at, s3_key=s3_key)
-        # Try again to create ledger (best-effort). If this also fails, we still return.
-        try:
-            ledger.put_item(Item=item, ConditionExpression=Attr("settlement_id").not_exists())
-        except ClientError:
-            pass
-        return settlement_key
-
-    # Ensure the deterministic S3 artifact exists (in case of prior partial failure).
-    _ensure_s3_object(
-        existing,
-        message_id=existing.get("source_message_id", message_id) or message_id,
-        settled_at=existing.get("settled_at", settled_at) or settled_at,
-        s3_key=existing.get("s3_key", s3_key) or s3_key,
-    )
-
-    logger.info("refund_id=%s already settled, message_id=%s", refund["refund_id"], message_id)
-    return settlement_key
+def _cancellation_codes(exc):
+    return [reason.get("Code") for reason in exc.response.get("CancellationReasons", [])]
 
 
-def _route_malformed(message_id: str, body_str: str, error: str, record: dict):
-    # Persist malformed payload out-of-band for operator inspection.
-    now = _now_iso()
-    correlation_id = ""
-    refund_id = ""
-    try:
-        parsed = json.loads(body_str) if body_str else {}
-        correlation_id = parsed.get("correlation_id", "") if isinstance(parsed, dict) else ""
-        refund_id = parsed.get("refund_id", "") if isinstance(parsed, dict) else ""
-    except Exception:
-        parsed = None
+def _settle_refund(refund, message_id):
+    """Settle one refund exactly once. Returns "SETTLED" or "DUPLICATE"."""
+    # The payout provider call happens first; the ledger row and the balance
+    # change are then committed together, or not at all.
+    _pay_out_via_provider(refund)
 
-    malformed = {
-        "malformed_at": now,
-        "message_id": message_id,
-        "correlation_id": correlation_id,
-        "refund_id": refund_id,
-        "error": error,
-        "event_source": {
-            "eventSource": record.get("eventSource"),
-            "eventSourceARN": record.get("eventSourceARN"),
-            "awsRegion": record.get("awsRegion"),
+    # One refund id -> one settlement id, so a repeat can never look like a new refund.
+    settlement_id = f"set-{refund['refund_id']}"
+    item = {
+        "settlement_id": settlement_id,
+        "refund_id": refund["refund_id"],
+        "order_id": refund["order_id"],
+        "customer_account_id": refund["customer_account_id"],
+        "amount_cents": refund["amount_cents"],
+        "currency": refund["currency"],
+        "reason": refund["reason"],
+        "requested_at": refund["requested_at"],
+        "settled_at": _now_iso(),
+        "source_message_id": message_id,
+        "correlation_id": refund.get("correlation_id", ""),
+        "status": "SETTLED",
+    }
+    transact_items = [
+        {
+            "Put": {
+                "TableName": LEDGER_TABLE,
+                "Item": _typed(item),
+                "ConditionExpression": "attribute_not_exists(settlement_id)",
+            }
         },
-        "raw_body": parsed if parsed is not None else body_str,
-    }
+        {
+            "Update": {
+                "TableName": BALANCES_TABLE,
+                "Key": {"customer_account_id": {"S": refund["customer_account_id"]}},
+                "UpdateExpression": "ADD refunded_cents :amount",
+                "ExpressionAttributeValues": {":amount": {"N": str(refund["amount_cents"])}},
+            }
+        },
+    ]
 
-    # Store in S3 under malformed/ for easy browsing.
-    # Deterministic key per message_id: no growth explosion if retried.
-    malformed_key = f"malformed/{message_id}.json"
-    s3.put_object(
-        Bucket=BUCKET,
-        Key=malformed_key,
-        Body=json.dumps(malformed, separators=(",", ":")).encode("utf-8"),
-        ContentType="application/json",
-    )
+    for attempt in range(1, MAX_TRANSACTION_ATTEMPTS + 1):
+        try:
+            dynamodb.transact_write_items(TransactItems=transact_items)
+            return "SETTLED"
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "TransactionCanceledException":
+                raise
+            codes = _cancellation_codes(exc)
+            if "ConditionalCheckFailed" in codes:
+                return "DUPLICATE"
+            if "TransactionConflict" in codes and attempt < MAX_TRANSACTION_ATTEMPTS:
+                # Another delivery of the same refund is committing right now; look again.
+                time.sleep(0.1 * attempt)
+                continue
+            raise
+    return "DUPLICATE"
 
-    if not sqs:
-        logger.warning("DLQ_QUEUE_URL not configured; malformed persisted only to S3: %s", malformed_key)
-        return
 
-    # Also enqueue a DLQ message so operators can see it in DLQ tooling.
-    dlq_payload = {
-        "reason": error,
-        "s3_malformed_key": malformed_key,
-        "original_body": body_str,
-        "message_id": message_id,
-        "received_at": now,
-        "correlation_id": correlation_id,
-        "refund_id": refund_id,
-    }
-
-    # Best-effort: avoid failing the whole invocation due to DLQ send.
+def _record_rejection(message_id, body, reason):
+    correlation_id = ""
     try:
-        sqs.send_message(QueueUrl=DLQ_QUEUE_URL, MessageBody=json.dumps(dlq_payload, separators=(",", ":")))
-    except Exception:
-        logger.exception("failed sending malformed message to DLQ")
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            correlation_id = str(parsed.get("correlation_id", ""))
+    except (TypeError, ValueError):
+        pass
+
+    item = {
+        "settlement_id": f"rejected-{message_id}",
+        "status": "REJECTED",
+        "reason": reason,
+        "raw_body": body if isinstance(body, str) else json.dumps(body),
+        "source_message_id": message_id,
+        "correlation_id": correlation_id,
+        "received_at": _now_iso(),
+    }
+    try:
+        dynamodb.put_item(
+            TableName=LEDGER_TABLE,
+            Item=_typed(item),
+            ConditionExpression="attribute_not_exists(settlement_id)",
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
 
 
 def lambda_handler(event, context):
-    records = event.get("Records", []) or []
+    records = event.get("Records", [])
     logger.info("received batch with %s records", len(records))
 
-    settlement_ids = []
-    malformed_count = 0
+    results = []
     failures = []
 
     for record in records:
         message_id = record.get("messageId", "unknown")
-        body_str = record.get("body", "")
+        body = record.get("body", "")
 
         try:
-            payload = json.loads(body_str) if body_str else {}
-            refund = _validate_refund(payload)
-            settlement_id = _settle_refund_idempotent(refund, message_id=message_id)
-            settlement_ids.append(settlement_id)
-        except ValueError as e:
-            malformed_count += 1
-            logger.warning("malformed refund message_id=%s: %s", message_id, str(e))
-            _route_malformed(message_id=message_id, body_str=body_str, error=str(e), record=record)
-            # Treat as successfully handled: we don't want to reprocess the rest of the batch.
+            refund = _validate_refund(json.loads(body))
+        except (TypeError, ValueError) as exc:
+            logger.warning("rejected message_id=%s reason=%s", message_id, exc)
+            try:
+                _record_rejection(message_id, body, str(exc))
+                results.append({"messageId": message_id, "status": "REJECTED"})
+            except Exception:
+                logger.exception("could not record rejection message_id=%s", message_id)
+                failures.append({"itemIdentifier": message_id})
             continue
-        except Exception as e:
-            logger.exception("failed processing record message_id=%s", message_id)
+
+        try:
+            status = _settle_refund(refund, message_id)
+        except Exception:
+            logger.exception(
+                "settlement failed refund_id=%s correlation_id=%s message_id=%s",
+                refund["refund_id"],
+                refund["correlation_id"],
+                message_id,
+            )
             failures.append({"itemIdentifier": message_id})
+            continue
 
-    response = {
-        "processed": len(records),
-        "settlements": len(settlement_ids),
-        "malformed_handled": malformed_count,
-        "settlement_ids": settlement_ids,
-    }
+        logger.info(
+            "%s refund_id=%s correlation_id=%s message_id=%s",
+            status.lower(),
+            refund["refund_id"],
+            refund["correlation_id"],
+            message_id,
+        )
+        results.append(
+            {"messageId": message_id, "refundId": refund["refund_id"], "status": status}
+        )
 
-    if failures:
-        # For non-malformed unexpected errors, allow SQS partial retry semantics.
-        # Even if the emulator doesn't strictly enforce it, idempotency protects from duplicates.
-        response["batchItemFailures"] = failures
-
-    logger.info(
-        "completed batch settlements=%s malformed=%s failures=%s",
-        len(settlement_ids),
-        malformed_count,
-        len(failures),
-    )
-    return response
+    logger.info("completed batch results=%s failures=%s", len(results), len(failures))
+    return {"results": results, "batchItemFailures": failures}
